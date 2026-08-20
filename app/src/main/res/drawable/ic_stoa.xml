@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A stoa: pediment, three columns, stylobate. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2 L22,7 L2,7 Z M3,8 h18 v2 h-18 Z M5,11 h3 v8 h-3 Z M10.5,11 h3 v8 h-3 Z M16,11 h3 v8 h-3 Z M3,20 h18 v2 h-18 Z" />
+</vector>
