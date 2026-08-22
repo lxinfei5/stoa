@@ -30,8 +30,9 @@ import stoa.socks.closeQuietly
  * Threading: one accept thread, then two pooled threads per live connection (blocking
  * pumps). Bounded by [ServerConfig.maxConnections]; over-cap accepts are closed
  * immediately, so memory and thread usage have a hard ceiling — this is what makes
- * multi-day runs on a phone predictable. No periodic/background work exists here:
- * every thread is parked on IO or gone.
+ * multi-day runs on a phone predictable. Idle relays are reaped by
+ * [ServerConfig.idleTimeoutMs] on the pump threads (`Socket.soTimeout`), so a
+ * half-closed peer that never FINs cannot pin a slot. No timer thread, no polling.
  *
  * Lifecycle: single-shot. `start()` once; `stop()` closes the listener and every
  * registered connection, which unblocks all pumps and drains the pool.
@@ -48,7 +49,11 @@ class ServerEngine(
 
     private val session =
         Socks5Session(config.credentials, resolver, connector, config.connectTimeoutMs)
-    private val relay = Relay(config.bufferSize)
+    private val relay = Relay(
+        bufferSize = config.bufferSize,
+        idleTimeoutMs = config.idleTimeoutMs,
+        onIdleTimeout = { log("idle timeout, closing relay") },
+    )
     private val connections = ConcurrentHashMap.newKeySet<Connection>()
     private val bytesUp = LongAdder()
     private val bytesDown = LongAdder()

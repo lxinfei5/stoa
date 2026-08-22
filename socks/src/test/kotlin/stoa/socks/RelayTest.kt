@@ -10,6 +10,7 @@ import kotlin.concurrent.thread
 import kotlin.random.Random
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import org.junit.After
 import org.junit.Test
@@ -124,6 +125,92 @@ class RelayTest {
         assertTrue(!relayThread.isAlive, "relay must unwind when a pump hits an IO error")
         assertTrue(clientNear.isClosed)
         assertTrue(brokenRemote.isClosed)
+    }
+
+    @Test(timeout = 10_000)
+    fun `idle timeout aborts when both directions stall`() {
+        val clock = AtomicLong(0)
+        val client = ScriptedDuplex(
+            listOf(ReadEvent.Timeout),
+            onTimeout = { clock.set(TimeUnit.SECONDS.toNanos(2)) },
+        )
+        val remote = ScriptedDuplex(listOf(ReadEvent.BlockUntilClose))
+        val relayThread = thread(name = "relay") {
+            Relay(idleTimeoutMs = 1_000, nanoTime = { clock.get() }).run(client, remote, pool)
+        }
+        relayThread.join(5_000)
+        assertTrue(!relayThread.isAlive, "relay must abort after bidirectional idle")
+        assertTrue(client.isClosed && remote.isClosed)
+    }
+
+    @Test(timeout = 10_000)
+    fun `client EOF with a silent remote is reaped by idle timeout`() {
+        val clock = AtomicLong(0)
+        val client = ScriptedDuplex(
+            listOf(ReadEvent.Data("request".toByteArray()), ReadEvent.Eof),
+        )
+        val remote = ScriptedDuplex(
+            listOf(ReadEvent.Timeout, ReadEvent.Timeout),
+            onTimeout = { clock.addAndGet(TimeUnit.SECONDS.toNanos(1)) },
+        )
+        val relayThread = thread(name = "relay") {
+            Relay(idleTimeoutMs = 1_000, nanoTime = { clock.get() }).run(client, remote, pool)
+        }
+        relayThread.join(5_000)
+        assertTrue(!relayThread.isAlive, "half-closed silent remote must not pin the relay")
+        assertTrue(client.isClosed && remote.isClosed)
+    }
+
+    @Test(timeout = 10_000)
+    fun `idle tick is ignored while the other direction is still transferring`() {
+        val clock = AtomicLong(0)
+        // Remote keeps delivering bytes (each delivery is "recent" activity). Client
+        // only sees soTimeout ticks — the production leak shape in reverse.
+        val remote = ScriptedDuplex(
+            listOf(
+                ReadEvent.Data("chunk1".toByteArray()),
+                ReadEvent.Data("chunk2".toByteArray()),
+                ReadEvent.Eof,
+            ),
+        )
+        val client = ScriptedDuplex(
+            listOf(ReadEvent.Timeout, ReadEvent.Timeout, ReadEvent.Timeout, ReadEvent.Eof),
+            onTimeout = { clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100)) },
+        )
+        val relayThread = thread(name = "relay") {
+            Relay(idleTimeoutMs = 1_000, nanoTime = { clock.get() }).run(client, remote, pool)
+        }
+        relayThread.join(5_000)
+        assertTrue(!relayThread.isAlive)
+        assertTrue(client.isClosed && remote.isClosed)
+        assertContentEquals("chunk1chunk2".toByteArray(), client.written.toByteArray())
+    }
+
+    @Test(timeout = 10_000)
+    fun `half-close linger is shorter than open idle`() {
+        val clock = AtomicLong(0)
+        val client = ScriptedDuplex(
+            listOf(ReadEvent.Data("request".toByteArray()), ReadEvent.Eof),
+        )
+        val remote = ScriptedDuplex(
+            listOf(ReadEvent.Timeout, ReadEvent.Timeout),
+            onTimeout = { clock.addAndGet(TimeUnit.SECONDS.toNanos(2)) },
+        )
+        val relayThread = thread(name = "relay") {
+            Relay(
+                idleTimeoutMs = 10_000,
+                halfCloseTimeoutMs = 1_000,
+                nanoTime = { clock.get() },
+            ).run(client, remote, pool)
+        }
+        relayThread.join(5_000)
+        assertTrue(!relayThread.isAlive, "silent peer after FIN must not wait the full idle window")
+        assertTrue(client.isClosed && remote.isClosed)
+    }
+
+    @Test
+    fun `negative idle timeout is rejected`() {
+        assertFailsWith<IllegalArgumentException> { Relay(idleTimeoutMs = -1) }
     }
 
     private fun InputStream.readFully(target: ByteArray) {

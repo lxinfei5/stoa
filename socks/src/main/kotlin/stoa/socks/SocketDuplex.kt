@@ -28,6 +28,13 @@ class SocketDuplex(
         }
     }
 
+    override fun setReadTimeoutMs(ms: Int) {
+        try {
+            if (!socket.isClosed) socket.soTimeout = ms.coerceAtLeast(0)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun close() {
         try {
             socket.close()

@@ -5,9 +5,11 @@ import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.random.Random
 import kotlin.test.assertContentEquals
@@ -214,5 +216,78 @@ class ServerEngineTest {
         assertFailsWith<IllegalArgumentException> {
             ServerConfig(port = 0, bindAllInterfaces = true, credentials = null)
         }
+    }
+
+    @Test
+    fun `negative idle timeout is rejected by config`() {
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig(port = 0, idleTimeoutMs = -1)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun `idle timeout reaps a half-closed relay whose remote never EOFs`() {
+        val hang = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val releaseRemote = CountDownLatch(1)
+        cleanups += {
+            releaseRemote.countDown()
+            hang.close()
+        }
+        val accepted = AtomicReference<Socket>()
+        thread(name = "hang-accept", isDaemon = true) {
+            try {
+                accepted.set(hang.accept())
+                releaseRemote.await()
+            } catch (_: IOException) {
+            } finally {
+                accepted.get()?.let { runCatching { it.close() } }
+            }
+        }
+
+        val server = engine(ServerConfig(port = 0, idleTimeoutMs = 400))
+        val socksClient = client(server.localAddress!!.port)
+        assertEquals(0x00, socksClient.greet(0x00))
+        assertEquals(0x00, socksClient.connectIpv4(loopback, hang.localPort))
+        awaitTrue(what = "relay up") { server.counters().activeConnections == 1 }
+
+        // TUN leak shape: client FINs, remote stays in FIN_WAIT2 / never EOFs.
+        socksClient.shutdownOutput()
+        awaitTrue(what = "idle timeout reaps half-closed relay", timeoutMs = 8_000) {
+            server.counters().activeConnections == 0
+        }
+        releaseRemote.countDown()
+    }
+
+    @Test(timeout = 30_000)
+    fun `half-close still delivers the remote response inside the idle window`() {
+        val echoServer = echo()
+        val server = engine(ServerConfig(port = 0, idleTimeoutMs = 3_000))
+        val socksClient = client(server.localAddress!!.port)
+        assertEquals(0x00, socksClient.greet(0x00))
+        assertEquals(0x00, socksClient.connectIpv4(loopback, echoServer.port))
+
+        val payload = byteArrayOf(9, 8, 7, 6)
+        socksClient.send(payload)
+        socksClient.shutdownOutput()
+        assertContentEquals(payload, socksClient.receive(payload.size))
+        awaitTrue(what = "echo finished") { server.counters().activeConnections == 0 }
+    }
+
+    @Test(timeout = 30_000)
+    fun `active transfer is not killed by idle timeout`() {
+        val echoServer = echo()
+        val server = engine(ServerConfig(port = 0, idleTimeoutMs = 400))
+        val socksClient = client(server.localAddress!!.port)
+        assertEquals(0x00, socksClient.greet(0x00))
+        assertEquals(0x00, socksClient.connectIpv4(loopback, echoServer.port))
+
+        repeat(8) { i ->
+            val chunk = Random(i).nextBytes(1024)
+            socksClient.send(chunk)
+            assertContentEquals(chunk, socksClient.receive(chunk.size))
+            Thread.sleep(150)
+        }
+        socksClient.close()
+        awaitTrue(what = "connection cleanup") { server.counters().activeConnections == 0 }
     }
 }
